@@ -1,6 +1,6 @@
 [package]
 name = "leonardo-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 authors = ["Leonardo PreCut Contributors"]
@@ -43,4 +43,4 @@ thiserror = "2"
 tracing = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 rayon = { version = "1.10", optional = true }
-quick-xml = { version = "0.37", optional = true }
+quick-xml = { version = "0.42", optional = true }

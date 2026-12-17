@@ -1453,14 +1453,12 @@ mod tests {
     fn assert_well_formed_xml(xml: &str) {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(true);
-        let mut buf = Vec::new();
         loop {
-            match reader.read_event_into(&mut buf) {
+            match reader.read_event() {
                 Ok(Event::Eof) => break,
                 Ok(_) => {}
                 Err(err) => panic!("Generated XML is not well-formed: {err}"),
             }
-            buf.clear();
         }
     }
 

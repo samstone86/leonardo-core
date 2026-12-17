@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 
 use crate::error::{MediaError, Result};
 use crate::models::{TimeRange, TimelineSettings};
@@ -222,7 +222,7 @@ pub fn import_fcpxml(xml: &str) -> Result<ImportedTimeline> {
                 }
             }
             Ok(Event::End(ref e)) => {
-                let tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let tag = e.local_name().as_ref().to_string();
                 match tag.as_str() {
                     "resources" => {
                         in_resources = false;
@@ -370,13 +370,13 @@ pub fn import_fcpxml(xml: &str) -> Result<ImportedTimeline> {
 }
 
 fn local_name_string(e: &BytesStart<'_>) -> String {
-    String::from_utf8_lossy(e.local_name().as_ref()).into_owned()
+    e.local_name().as_ref().to_string()
 }
 
 fn get_attr(e: &BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key.as_bytes() {
-            if let Ok(val) = attr.unescape_value() {
+        if attr.key.as_ref() == key {
+            if let Ok(val) = attr.normalized_value(XmlVersion::Explicit1_0) {
                 return Some(val.into_owned());
             }
         }
