@@ -8,13 +8,16 @@ use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{MediaError, Result};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Strictly-LGPL video encoders supported by `leonardo-core`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum LgplVideoEncoder {
     /// NVIDIA NVENC hardware H.264 encoder (`h264_nvenc`).
     H264Nvenc,
@@ -182,6 +185,20 @@ pub fn select_lgpl_video_encoder(available: &[LgplVideoEncoder]) -> Option<LgplV
     available.first().copied()
 }
 
+/// Selects `preferred` when it is present in `available`, otherwise falls back to
+/// [`select_lgpl_video_encoder`].
+pub fn select_lgpl_video_encoder_with_preference(
+    available: &[LgplVideoEncoder],
+    preferred: Option<LgplVideoEncoder>,
+) -> Option<LgplVideoEncoder> {
+    if let Some(pref) = preferred {
+        if available.contains(&pref) {
+            return Some(pref);
+        }
+    }
+    select_lgpl_video_encoder(available)
+}
+
 /// Builds the video encoder FFmpeg CLI arguments (`-c:v`, `-pix_fmt`, optional `-g`, and bitrate/quality).
 ///
 /// For `mpeg4`, uses `-q:v 5` unless `bitrate` is explicitly provided; for H.264 encoders,
@@ -337,5 +354,25 @@ Encoders:
             mpeg4_args,
             ["-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-q:v", "5"]
         );
+    }
+
+    #[test]
+    fn select_with_preference_honors_available_choice_and_falls_back() {
+        let available = [
+            LgplVideoEncoder::H264Nvenc,
+            LgplVideoEncoder::LibOpenH264,
+            LgplVideoEncoder::Mpeg4,
+        ];
+        let picked_sw = select_lgpl_video_encoder_with_preference(
+            &available,
+            Some(LgplVideoEncoder::LibOpenH264),
+        );
+        assert_eq!(picked_sw, Some(LgplVideoEncoder::LibOpenH264));
+
+        let picked_fallback = select_lgpl_video_encoder_with_preference(
+            &available,
+            Some(LgplVideoEncoder::H264Videotoolbox),
+        );
+        assert_eq!(picked_fallback, select_lgpl_video_encoder(&available));
     }
 }

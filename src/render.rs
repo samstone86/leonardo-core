@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio_mix::VolumeKeyframe;
 use crate::encoder::{
-    encoder_args, probe_available_encoders, select_lgpl_video_encoder, LgplVideoEncoder,
+    encoder_args, probe_available_encoders, select_lgpl_video_encoder_with_preference,
+    LgplVideoEncoder,
 };
 use crate::error::{MediaError, Result};
 use crate::tools::ToolPaths;
@@ -33,6 +34,10 @@ static TEMP_RENDER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const fn default_speed() -> f32 {
     1.0
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Target output resolution preset for MP4 rendering.
@@ -177,6 +182,11 @@ pub struct RenderAudioTrack {
     pub fade_in_secs: f64,
     /// Fade-out duration in seconds at the end of the track.
     pub fade_out_secs: f64,
+    /// Whether timeline `ducking_keyframes` should attenuate this audio track (default `true`).
+    ///
+    /// Set to `false` for foreground tracks such as voiceover so only background music is ducked.
+    #[serde(default = "default_true")]
+    pub apply_ducking: bool,
 }
 
 /// Encoding and framing configuration for MP4 rendering.
@@ -197,6 +207,11 @@ pub struct RenderConfig {
     pub audio_bitrate_kbps: u32,
     /// Output audio sample rate in Hz.
     pub audio_sample_rate_hz: u32,
+    /// Optional preferred strictly-LGPL encoder (e.g. `Some(LgplVideoEncoder::H264Nvenc)`).
+    ///
+    /// Falls back to platform priority when `None` or unavailable.
+    #[serde(default)]
+    pub preferred_encoder: Option<LgplVideoEncoder>,
 }
 
 impl Default for RenderConfig {
@@ -209,6 +224,7 @@ impl Default for RenderConfig {
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 192,
             audio_sample_rate_hz: 48_000,
+            preferred_encoder: None,
         }
     }
 }
@@ -805,8 +821,10 @@ fn build_render_ffmpeg_args_for_output(
             }
         }
 
-        if let Some(expr) = &ducking_expr {
-            chain.push(format!("volume=volume='{expr}':eval=frame"));
+        if track.apply_ducking {
+            if let Some(expr) = &ducking_expr {
+                chain.push(format!("volume=volume='{expr}':eval=frame"));
+            }
         }
 
         let label = format!("[atrk{track_idx}]");
@@ -924,7 +942,11 @@ where
 
     let ffmpeg_bin = tools.require_ffmpeg()?;
     let available_encoders = probe_available_encoders(ffmpeg_bin)?;
-    let encoder = select_lgpl_video_encoder(&available_encoders).ok_or_else(|| {
+    let encoder = select_lgpl_video_encoder_with_preference(
+        &available_encoders,
+        spec.config.preferred_encoder,
+    )
+    .ok_or_else(|| {
         MediaError::RenderFailed(
             "No strictly-LGPL video encoder available in ffmpeg (h264_nvenc, h264_mf, \
              h264_videotoolbox, libopenh264, mpeg4)"
@@ -1356,6 +1378,7 @@ mod tests {
                 gain_db: 1.5,
                 fade_in_secs: 0.1,
                 fade_out_secs: 0.25,
+                apply_ducking: false,
             },
             RenderAudioTrack {
                 source_path: PathBuf::from("/audio/music.mp3"),
@@ -1365,6 +1388,7 @@ mod tests {
                 gain_db: -14.0,
                 fade_in_secs: 1.0,
                 fade_out_secs: 2.0,
+                apply_ducking: true,
             },
         ];
         spec.ducking_keyframes = vec![
@@ -1402,6 +1426,17 @@ mod tests {
         assert!(fc.contains("volume=volume='if(lt(t,1.000000)"));
         assert!(fc.contains(":eval=frame"));
         assert!(fc.contains("[aclip1][atrk0][atrk1]amix=inputs=3:duration=longest:normalize=0"));
+
+        let voiceover_chain = fc
+            .split(';')
+            .find(|part| part.ends_with("[atrk0]"))
+            .expect("voiceover chain");
+        let music_chain = fc
+            .split(';')
+            .find(|part| part.ends_with("[atrk1]"))
+            .expect("music chain");
+        assert!(!voiceover_chain.contains(":eval=frame"));
+        assert!(music_chain.contains(":eval=frame"));
     }
 
     #[test]

@@ -208,6 +208,105 @@ pub fn plan_music_sequence(
     placements
 }
 
+/// Sequences background music tracks across `[0.0, total_duration_secs]`, automatically
+/// looping the track list with crossfades until the full timeline duration is covered.
+///
+/// Behaves identically to [`plan_music_sequence`] when the tracks already cover or exceed
+/// `total_duration_secs`, and applies boundary fade-in on the first placement and fade-out
+/// on the final placement.
+pub fn plan_music_sequence_looped(
+    music_tracks: &[MusicTrack],
+    music_rules: &MusicRules,
+    total_duration_secs: f64,
+) -> Vec<MusicPlacement> {
+    if !music_rules.enabled || !total_duration_secs.is_finite() || total_duration_secs <= 0.0 {
+        return Vec::new();
+    }
+
+    let valid_tracks: Vec<&MusicTrack> = music_tracks
+        .iter()
+        .filter(|t| t.duration_secs.is_finite() && t.duration_secs > TIME_EPSILON)
+        .collect();
+    if valid_tracks.is_empty() {
+        return Vec::new();
+    }
+
+    let fade_in_rule = sanitize_non_negative(music_rules.fade_in_secs);
+    let fade_out_rule = sanitize_non_negative(music_rules.fade_out_secs);
+    let crossfade_rule = sanitize_non_negative(music_rules.crossfade_secs);
+
+    let mut placements: Vec<MusicPlacement> = Vec::new();
+    let mut cursor = 0.0_f64;
+    let mut index: usize = 0;
+
+    // Hard safety cap prevents runaway iteration on degenerate sub-millisecond tracks.
+    const MAX_LOOP_PLACEMENTS: usize = 10_000;
+
+    while cursor + TIME_EPSILON < total_duration_secs && placements.len() < MAX_LOOP_PLACEMENTS {
+        let track = valid_tracks[index % valid_tracks.len()];
+        index += 1;
+
+        let track_dur = track.duration_secs;
+        let gain_db = if track.gain_db.is_finite() {
+            track.gain_db
+        } else {
+            0.0
+        };
+
+        if let Some(prev) = placements.last_mut() {
+            let max_cf = prev.duration_secs.min(track_dur) * CROSSFADE_MAX_RATIO;
+            let cf = crossfade_rule.min(max_cf);
+            let start = (cursor - cf).max(0.0);
+            let overlap = (cursor - start).max(0.0);
+            let end = (start + track_dur).min(total_duration_secs);
+            let dur = end - start;
+            if dur <= TIME_EPSILON || end <= cursor + TIME_EPSILON {
+                break;
+            }
+
+            prev.fade_out_secs = overlap.min(prev.duration_secs);
+            placements.push(MusicPlacement {
+                track_id: track.id.clone(),
+                source_path: track.source_path.clone(),
+                timeline_start_secs: start,
+                timeline_end_secs: end,
+                source_start_secs: 0.0,
+                duration_secs: dur,
+                gain_db,
+                fade_in_secs: overlap.min(dur),
+                fade_out_secs: 0.0,
+            });
+            cursor = end;
+        } else {
+            let start = 0.0;
+            let end = track_dur.min(total_duration_secs);
+            let dur = end - start;
+            if dur <= TIME_EPSILON {
+                break;
+            }
+
+            placements.push(MusicPlacement {
+                track_id: track.id.clone(),
+                source_path: track.source_path.clone(),
+                timeline_start_secs: start,
+                timeline_end_secs: end,
+                source_start_secs: 0.0,
+                duration_secs: dur,
+                gain_db,
+                fade_in_secs: fade_in_rule.min(dur),
+                fade_out_secs: 0.0,
+            });
+            cursor = end;
+        }
+    }
+
+    if let Some(last) = placements.last_mut() {
+        last.fade_out_secs = fade_out_rule.min(last.duration_secs);
+    }
+
+    placements
+}
+
 /// Computes speech-aware music ducking keyframes, contiguous fallback segments,
 /// and ducking markers across `[0.0, total_duration_secs]`.
 pub fn compute_music_ducking(
@@ -726,5 +825,41 @@ mod tests {
 
         let decoded: AudioMixPlan = serde_json::from_str(&json).expect("deserialize AudioMixPlan");
         assert_eq!(decoded, plan);
+    }
+
+    #[test]
+    fn plan_music_sequence_looped_repeats_short_track_across_full_duration() {
+        let track = MusicTrack {
+            id: "bg-1".to_string(),
+            source_path: PathBuf::from("bg.mp3"),
+            duration_secs: 10.0,
+            gain_db: -12.0,
+            beats_secs: Vec::new(),
+        };
+        let rules = MusicRules {
+            enabled: true,
+            fade_in_secs: 1.5,
+            fade_out_secs: 2.0,
+            crossfade_secs: 2.0,
+            ..MusicRules::default()
+        };
+
+        let placements = plan_music_sequence_looped(&[track], &rules, 25.0);
+        // 1st: 0..10, 2nd: 8..18, 3rd: 16..25
+        assert_eq!(placements.len(), 3);
+        assert!((placements[0].timeline_start_secs - 0.0).abs() < 1e-6);
+        assert!((placements[0].timeline_end_secs - 10.0).abs() < 1e-6);
+        assert!((placements[0].fade_in_secs - 1.5).abs() < 1e-6);
+        assert!((placements[0].fade_out_secs - 2.0).abs() < 1e-6);
+
+        assert!((placements[1].timeline_start_secs - 8.0).abs() < 1e-6);
+        assert!((placements[1].timeline_end_secs - 18.0).abs() < 1e-6);
+        assert!((placements[1].fade_in_secs - 2.0).abs() < 1e-6);
+        assert!((placements[1].fade_out_secs - 2.0).abs() < 1e-6);
+
+        assert!((placements[2].timeline_start_secs - 16.0).abs() < 1e-6);
+        assert!((placements[2].timeline_end_secs - 25.0).abs() < 1e-6);
+        assert!((placements[2].fade_in_secs - 2.0).abs() < 1e-6);
+        assert!((placements[2].fade_out_secs - 2.0).abs() < 1e-6);
     }
 }
