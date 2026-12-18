@@ -1,0 +1,176 @@
+name: Build & Release whisper-cli
+
+on:
+  push:
+    tags:
+      - 'whisper-v*'
+  workflow_dispatch:
+    inputs:
+      whisper_version:
+        description: 'whisper.cpp release tag to build (e.g. v1.9.6)'
+        required: false
+        default: 'v1.9.6'
+        type: string
+      release_tag:
+        description: 'GitHub Release tag to create or update (e.g. whisper-v1.9.6)'
+        required: false
+        default: 'whisper-v1.9.6'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build whisper-cli (${{ matrix.asset_name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: whisper-cli-windows-x64.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: whisper-cli-macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_name: whisper-cli-macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Resolve whisper.cpp version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            WHISPER_VERSION="${{ inputs.whisper_version }}"
+          else
+            WHISPER_VERSION="${{ github.ref_name }}"
+            WHISPER_VERSION="${WHISPER_VERSION#whisper-}"
+          fi
+          if [[ -z "$WHISPER_VERSION" ]]; then
+            echo "::error::Could not resolve WHISPER_VERSION."
+            exit 1
+          fi
+          echo "WHISPER_VERSION=${WHISPER_VERSION}" >> "$GITHUB_ENV"
+          echo "Resolved WHISPER_VERSION=${WHISPER_VERSION}"
+
+      - name: Build static whisper-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-whisper-sidecar.mjs \
+            --target ${{ matrix.target }} \
+            --version "$WHISPER_VERSION" \
+            --out "dist/${{ matrix.asset_name }}" \
+            --force
+
+      - name: Upload whisper-cli binary artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  release:
+    name: Publish whisper-cli GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all whisper-cli artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: release-artifacts
+
+      - name: Prepare release files and SHA256SUMS.txt
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RELEASE_TAG="${{ inputs.release_tag }}"
+            WHISPER_VERSION="${{ inputs.whisper_version }}"
+            if [[ -z "$RELEASE_TAG" ]]; then
+              RELEASE_TAG="whisper-${WHISPER_VERSION}"
+            fi
+          else
+            RELEASE_TAG="${{ github.ref_name }}"
+            WHISPER_VERSION="${RELEASE_TAG#whisper-}"
+          fi
+
+          if [[ -z "$RELEASE_TAG" || -z "$WHISPER_VERSION" ]]; then
+            echo "::error::Could not resolve RELEASE_TAG or WHISPER_VERSION."
+            exit 1
+          fi
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "whisper_version=${WHISPER_VERSION}" >> "$GITHUB_OUTPUT"
+
+          echo "=== Downloaded artifact tree ==="
+          find release-artifacts -maxdepth 4 -ls
+
+          mkdir -p release-files
+          find release-artifacts -type f -name 'whisper-cli-*' -exec cp -v {} release-files/ \;
+
+          if [[ -z "$(ls -A release-files)" ]]; then
+            echo "::error::No whisper-cli-* binaries found in release-artifacts!"
+            exit 1
+          fi
+
+          cd release-files
+          rm -f SHA256SUMS.txt
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
+          echo "=== Final release assets for ${RELEASE_TAG} ==="
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          WHISPER_VERSION: ${{ steps.meta.outputs.whisper_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          Static standalone \`whisper-cli\` binaries built from upstream [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/tag/${WHISPER_VERSION}) (${WHISPER_VERSION}).
+
+          ### Highlights
+          - **Zero external DLL/dylib dependencies**: fully static builds (\`BUILD_SHARED_LIBS=OFF\`, static MSVC \`/MT\` runtime on Windows, embedded Metal shader library on Apple Silicon).
+          - **Apple Silicon Metal GPU acceleration**: \`whisper-cli-macos-arm64\` is compiled with \`GGML_METAL=ON\` and \`GGML_METAL_EMBED_LIBRARY=ON\`.
+          - **License**: MIT (upstream \`whisper.cpp\` license).
+          - **Integrity**: Verify downloads with \`SHA256SUMS.txt\`.
+
+          ### Assets
+          - \`whisper-cli-windows-x64.exe\` (Windows x86_64, static MSVC runtime)
+          - \`whisper-cli-macos-arm64\` (macOS Apple Silicon, embedded Metal GPU)
+          - \`whisper-cli-macos-x64\` (macOS Intel x86_64, CPU)
+          - \`SHA256SUMS.txt\` (SHA-256 checksums for all binaries)
+          EOF
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; uploading updated assets..."
+            gh release upload "$RELEASE_TAG" release-files/* --clobber --repo "${{ github.repository }}"
+            gh release edit "$RELEASE_TAG" \
+              --repo "${{ github.repository }}" \
+              --title "whisper.cpp static binaries (${RELEASE_TAG})" \
+              --notes "$NOTES"
+          else
+            gh release create "$RELEASE_TAG" \
+              release-files/* \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "whisper.cpp static binaries (${RELEASE_TAG})" \
+              --notes "$NOTES"
+          fi

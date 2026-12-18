@@ -29,6 +29,9 @@ pub mod proxies;
 #[cfg(feature = "whisper")]
 pub mod whisper;
 
+#[cfg(feature = "whisper")]
+pub mod whisper_setup;
+
 #[cfg(feature = "audio-mix")]
 pub mod audio_mix;
 
